@@ -1188,11 +1188,13 @@ def test_a_failed_spawn_drops_its_payload_before_it_frees_the_slot(tmp_path, mon
     monkeypatch.setattr(
         hooks_cli.subprocess, "Popen", MagicMock(side_effect=OSError("no interpreter"))
     )
-    payloads_at_release = []
+    cleanup_state = []
     real_release = hooks_cli._release_slot
 
     def release(pid_file):
-        payloads_at_release.append(sorted(hooks_cli.STATE_DIR.glob("diary_checkpoint_*")))
+        cleanup_state.append(
+            (pid_file.exists(), list(hooks_cli.STATE_DIR.glob("diary_checkpoint_*")))
+        )
         real_release(pid_file)
 
     monkeypatch.setattr(hooks_cli, "_release_slot", release)
@@ -1202,7 +1204,7 @@ def test_a_failed_spawn_drops_its_payload_before_it_frees_the_slot(tmp_path, mon
     ):
         _run_stop(path)
 
-    assert payloads_at_release == [[]]
+    assert cleanup_state == [(True, [])], "the payload must be gone while the slot still exists"
     assert list(hooks_cli._MINE_PID_DIR.glob("*")) == []
 
 

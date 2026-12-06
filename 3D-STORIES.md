@@ -126,11 +126,11 @@ release branch. Upstream is [MemPalace/mempalace](https://github.com/MemPalace/m
       `-8` still held a reply for up to 22 s when the hub was slow (about 3 Stops a day, 15 to
       22 s, measured 2026-11-18 to 2026-12-06). The hook now writes the checkpoint to
       `hook_state/diary_checkpoint_<session>.json` (mode 0600), starts a detached child, and
-      prints "checkpoint queued". The child gives the hub its full 60 s, then starts the log's
-      mine, then moves the marker forward (never back). The marker rule is unchanged: it moves
-      when the note landed or when `_ingest_transcript` reports no ingest work left pending
-      (the mine was started, or mining is off, the log is missing or too small, or the config
-      could not be read). A hub wait that runs out writes nothing a second time.
+      prints "checkpoint queued". The child gives the hub its usual 60 s write timeout, then
+      tries to start transcript ingest. It moves the save marker forward (never back) when the note lands or
+      `_ingest_transcript` returns `True`, meaning it considers the ingest handled. For example,
+      the mine may already be running or transcript mining may be off. A timeout on the hub's
+      diary write skips the local fallback for that attempt.
     - A Stop claims the session's slot, named after its payload file, before it writes the
       payload. A Stop that finds the slot held leaves the payload alone and does nothing else.
       Under the slot it reads the marker again and queues only if a save is still due, so a
@@ -140,6 +140,9 @@ release branch. Upstream is [MemPalace/mempalace](https://github.com/MemPalace/m
       races (an empty slot read as stale while its owner writes it, and two Stops reclaiming
       one stale slot at once), and a slot older than `MEMPALACE_MINE_TIMEOUT_HOURS` (2 h by
       default) counts as stale.
+    - Not covered: if the hook cannot write the child's PID into the slot after the spawn, the
+      slot keeps the hook's PID. After the hook exits, a later Stop can reclaim the slot and
+      replace the running child's payload.
     - The child drops the working-folder entries (`''` and `.`) from its import path and puts
       the hook's own package folder on it when missing, so it imports the copy its hook runs
       from, not a mempalace checkout in the session's folder.
