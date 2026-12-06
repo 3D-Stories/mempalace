@@ -24,6 +24,7 @@ import os
 import random
 import signal
 import socket
+import subprocess
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -51,6 +52,19 @@ def _isolated_hook_state(monkeypatch, tmp_path):
     monkeypatch.setattr(hooks_cli, "_maybe_auto_ingest", MagicMock())
     monkeypatch.setenv("MEMPALACE_HUB_FORWARD", "0")
     return state_dir
+
+
+@pytest.fixture(autouse=True)
+def spawned(monkeypatch):
+    """No test starts a real process: each spawn is recorded instead."""
+    calls = []
+
+    def fake_spawn(cmd):
+        calls.append(list(cmd))
+        return True
+
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", fake_spawn)
+    return calls
 
 
 # ── Transcript builders ──────────────────────────────────────────────────
@@ -579,7 +593,9 @@ class _FixedDatetime(datetime):
         return cls(2026, 1, 2, 3, 4, 5)
 
 
-def test_save_stop_reads_the_transcript_once_and_files_the_same_entry(tmp_path, monkeypatch):
+def test_save_stop_reads_the_transcript_once_and_files_the_same_entry(
+    tmp_path, monkeypatch, spawned
+):
     path = tmp_path / "session.jsonl"
     size = _big_transcript(path, user_rows=40)
     assert size > 2_000_000
@@ -600,16 +616,21 @@ def test_save_stop_reads_the_transcript_once_and_files_the_same_entry(tmp_path, 
     )
     assert before["count"] == 30
 
+    # The Stop queues the checkpoint, and its child files it from the payload.
     with _count_transcript_reads(path) as counter:
         output = _run_stop(path)
+        (cmd,) = _diary_spawns(spawned)
+        hooks_cli.run_detached_diary_checkpoint(cmd[-1])
 
-    assert output["systemMessage"].startswith("✦ 30 memories woven into the palace")
+    assert output["systemMessage"].startswith(
+        "✦ checkpoint queued — 30 messages being woven into the palace"
+    )
     assert len(filed) == 2
     assert filed[1] == filed[0], "the Stop hook must file the same entry as the full parse"
     assert "|msgs:30|recent:" in filed[1][1]
     assert counter["bytes"] <= size + _READ_SLACK, (
-        f"a save Stop read {counter['bytes']} bytes of a {size} byte transcript: "
-        "more than one pass over it"
+        f"a save Stop and its child read {counter['bytes']} bytes of a {size} byte "
+        "transcript: more than one pass over it"
     )
     assert (hooks_cli.STATE_DIR / "sess_last_save").read_text(encoding="utf-8") == "40"
 
@@ -645,12 +666,11 @@ def test_save_diary_direct_reads_the_transcript_end_itself_when_not_handed_messa
     assert filed[0][1].get("timeout") is None
 
 
-# ── 7. The hub wait fits inside the hook ─────────────────────────────────
-
-
-def _stop_hook_limit_s() -> float:
-    config = json.loads((REPO_ROOT / ".claude-plugin" / "hooks" / "hooks.json").read_text())
-    return float(config["hooks"]["Stop"][0]["hooks"][0]["timeout"])
+# ── 7. The hub forward and its waits ─────────────────────────────────────
+#
+# The Stop hook no longer waits on the hub (section 9 hands the write to a
+# child), so the old Stop budget is gone. These tests drive the forward
+# itself, and the child, which keeps the hub's full wait.
 
 
 class _Clock:
@@ -723,100 +743,22 @@ def _save_transcript(tmp_path) -> Path:
     return path
 
 
-def test_stop_hook_hub_wait_is_shorter_than_the_hook_limit(tmp_path, live_hub):
-    """A wait longer than the hook's own limit can never end: the hook is killed first."""
-    path = _save_transcript(tmp_path)
-    hub = _FakeHub(needs_s=12.0)
-
-    with patch("urllib.request.urlopen", hub):
-        output = _run_stop(path)
-
-    assert "systemMessage" in output, "a hub that answers in 12 s must still be waited for"
-    assert hub.timeouts["write"] < _stop_hook_limit_s()
-    assert hub.timeouts["write"] >= 12.0
-
-
-def test_slow_hub_times_out_inside_the_budget_and_the_marker_still_advances(
-    tmp_path, monkeypatch, live_hub
-):
-    path = _save_transcript(tmp_path)
+def test_hub_wait_never_drops_below_the_floor(monkeypatch, live_hub):
+    """A caller that already used its whole allowance still gives the hub a moment."""
     clock = _Clock()
     monkeypatch.setattr(hooks_cli, "time", clock)
-    started = clock.now
-    real_scan = hooks_cli._scan_transcript
-
-    def slow_scan(transcript_path):
-        clock.now += 10.0  # a first scan that used its whole time box
-        return real_scan(transcript_path)
-
-    monkeypatch.setattr(hooks_cli, "_scan_transcript", slow_scan)
-    hub = _FakeHub(needs_s=600.0, clock=clock, health_s=2.0)  # slower than any budget
-    forward_calls = []
-    real_forward = hooks_cli._forward_diary_to_hub
-
-    def spy_forward(*args, **kwargs):
-        forward_calls.append((clock.now, kwargs.get("timeout")))
-        status = real_forward(*args, **kwargs)
-        forward_calls.append(status)
-        return status
-
-    monkeypatch.setattr(hooks_cli, "_forward_diary_to_hub", spy_forward)
+    hub = _FakeHub(needs_s=600.0, clock=clock, health_s=0.5)
 
     with patch("urllib.request.urlopen", hub):
-        output = _run_stop(path)
-
-    budget = hooks_cli._STOP_HOOK_BUDGET_S
-    reserve = hooks_cli._STOP_HOOK_RESERVE_S
-    assert budget < _stop_hook_limit_s()
-    (called_at, timeout), status = forward_calls
-    remaining = budget - reserve - (called_at - started)
-    assert timeout == pytest.approx(remaining)
-    assert timeout == pytest.approx(budget - reserve - 10.0)
-    # The health probe's two seconds come out of the same allowance.
-    assert hub.timeouts["write"] == pytest.approx(remaining - 2.0)
-    assert status is None, "the hub may have filed it: never a second local copy"
-    assert "did not complete the diary checkpoint" in _hook_log()
-
-    # The hook got to its marker logic by itself, inside its budget.
-    assert clock.now - started <= budget - reserve + 1e-6
-    hooks_cli._ingest_transcript.assert_called_once_with(str(path))
-    assert (hooks_cli.STATE_DIR / "sess_last_save").read_text(encoding="utf-8") == "20"
-    assert output == {}
-
-
-def test_slow_hub_and_no_ingest_leaves_the_marker_for_a_retry(tmp_path, monkeypatch, live_hub):
-    """The #2403 rule is unchanged: nothing landed and nothing dispatched, so retry."""
-    path = _save_transcript(tmp_path)
-    hooks_cli._ingest_transcript.return_value = False
-
-    with patch("urllib.request.urlopen", _FakeHub(needs_s=600.0)):
-        output = _run_stop(path)
-
-    assert output == {}
-    assert not (hooks_cli.STATE_DIR / "sess_last_save").exists()
-
-
-def test_hub_wait_never_drops_below_the_floor(tmp_path, monkeypatch, live_hub):
-    """A hook that already used its whole budget still gives the hub a moment."""
-    path = _save_transcript(tmp_path)
-    clock = _Clock()
-    monkeypatch.setattr(hooks_cli, "time", clock)
-    real_scan = hooks_cli._scan_transcript
-
-    def very_slow_scan(transcript_path):
-        clock.now += 28.0
-        return real_scan(transcript_path)
-
-    monkeypatch.setattr(hooks_cli, "_scan_transcript", very_slow_scan)
-    hub = _FakeHub(needs_s=600.0, clock=clock)
-
-    with patch("urllib.request.urlopen", hub):
-        _run_stop(path)
+        status = hooks_cli._forward_diary_to_hub(
+            "claude", "CHECKPOINT:x", "checkpoint", "w", timeout=0.5
+        )
 
     floor = hooks_cli._HUB_DIARY_MIN_TIMEOUT_S
     assert 0 < floor <= 2.0
+    assert hub.timeouts["health"] == pytest.approx(0.5)
     assert hub.timeouts["write"] == pytest.approx(floor)
-    assert hub.timeouts["health"] <= floor
+    assert status is None, "the hub may have filed it: never a second local copy"
 
 
 def test_hub_forward_keeps_its_default_wait_for_other_callers(live_hub):
@@ -943,3 +885,220 @@ def test_tail_read_stops_at_its_byte_cap(tmp_path, monkeypatch):
     path.write_bytes(old + filler * 50 + _line(_user("new question")) + b"\n")
     monkeypatch.setattr(hooks_cli, "_RECENT_TAIL_MAX_BYTES", 20_000, raising=False)
     assert hooks_cli._extract_recent_messages_tail(str(path)) == ["new question"]
+
+
+# ── 9. The Stop hook hands its diary write to a background child ──────────
+#
+# The wait for the hub's diary write inside the Stop hook cost up to 22 s at
+# the end of a reply (about 3 Stops a day, measured 2026-11-18 to 2026-12-06).
+# The hook now puts the checkpoint in a payload file and starts a detached
+# child. The child files it with the hub's full wait, then starts the mines
+# and moves the save marker, so the hook itself never waits on the hub.
+
+
+def _diary_spawns(spawned) -> list:
+    return [cmd for cmd in spawned if "run_detached_diary_checkpoint" in " ".join(cmd)]
+
+
+def _queue_one(tmp_path, spawned):
+    """One save Stop that must queue a checkpoint and never call the hub itself."""
+    path = _save_transcript(tmp_path)
+    with patch.object(
+        hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
+    ):
+        _run_stop(path)
+    (cmd,) = _diary_spawns(spawned)
+    return path, cmd[-1]
+
+
+def _marker():
+    last_save = hooks_cli.STATE_DIR / "sess_last_save"
+    return last_save.read_text(encoding="utf-8") if last_save.exists() else None
+
+
+def test_save_stop_never_waits_on_the_hub(tmp_path, monkeypatch, live_hub, spawned):
+    path = _save_transcript(tmp_path)
+    clock = _Clock()
+    monkeypatch.setattr(hooks_cli, "time", clock)
+    started = clock.now
+    hub = _FakeHub(needs_s=600.0, clock=clock)  # slower than any wait
+
+    with patch("urllib.request.urlopen", hub):
+        output = _run_stop(path)
+
+    waited = clock.now - started
+    assert waited < 1.0, f"the Stop hook waited {waited:.1f} s for the hub"
+    assert hub.timeouts == {}, "the Stop hook itself must not call the hub"
+    assert output["systemMessage"].startswith(
+        "✦ checkpoint queued — 20 messages being woven into the palace"
+    )
+    (cmd,) = _diary_spawns(spawned)
+    payload = json.loads(Path(cmd[-1]).read_text(encoding="utf-8"))
+    assert payload["session_id"] == "sess"
+    assert payload["exchange_count"] == 20
+    assert payload["transcript_path"] == str(path)
+    assert payload["recent"] == [f"question {i} about the parser" for i in range(20)]
+    # The child starts the mines and moves the marker, after the diary write.
+    hooks_cli._ingest_transcript.assert_not_called()
+    hooks_cli._maybe_auto_ingest.assert_not_called()
+    assert _marker() is None
+
+
+def test_child_files_the_checkpoint_then_mines_then_moves_the_marker(
+    tmp_path, monkeypatch, spawned
+):
+    path, payload_path = _queue_one(tmp_path, spawned)
+    events = []
+
+    def fake_forward(agent_name, entry, topic, wing, **kwargs):
+        events.append(("diary", agent_name, entry, topic, wing, kwargs.get("timeout")))
+        return True
+
+    monkeypatch.setattr(hooks_cli, "_forward_diary_to_hub", fake_forward)
+    hooks_cli._ingest_transcript.side_effect = lambda p: events.append(("ingest", p)) or True
+    hooks_cli._maybe_auto_ingest.side_effect = lambda: events.append(("auto",))
+
+    hooks_cli.run_detached_diary_checkpoint(payload_path)
+
+    assert [event[0] for event in events] == ["diary", "ingest", "auto"]
+    _, agent, entry, topic, wing, timeout = events[0]
+    assert (agent, topic) == ("claude", "checkpoint")
+    assert wing == hooks_cli._wing_from_transcript_path(str(path))
+    assert "|session:sess|msgs:20|recent:question 10 about the parser|" in entry
+    assert timeout is None, "the child has no Stop deadline: the hub keeps its full wait"
+    assert events[1] == ("ingest", str(path))
+    assert _marker() == "20"
+    assert not Path(payload_path).exists()
+
+
+def test_child_gives_a_slow_hub_its_full_wait(tmp_path, live_hub, spawned):
+    path, payload_path = _queue_one(tmp_path, spawned)
+    hub = _FakeHub(needs_s=40.0)  # past the old 22 s Stop budget, inside the default
+
+    with patch("urllib.request.urlopen", hub):
+        hooks_cli.run_detached_diary_checkpoint(payload_path)
+
+    assert hub.timeouts["write"] == pytest.approx(hooks_cli._HUB_DIARY_TIMEOUT_S)
+    assert "Diary checkpoint saved via hub: diary_1" in _hook_log()
+    assert _marker() == "20"
+
+
+@pytest.mark.parametrize("ingest_dispatched, marker", [(True, "20"), (False, None)])
+def test_child_moves_the_marker_only_when_something_landed(
+    tmp_path, monkeypatch, live_hub, spawned, ingest_dispatched, marker
+):
+    """The #2403 rule, now in the child: nothing landed and nothing dispatched, so retry."""
+    path, payload_path = _queue_one(tmp_path, spawned)
+    hub = _FakeHub(needs_s=600.0)  # slower than the hub's full wait
+    statuses = []
+    real_forward = hooks_cli._forward_diary_to_hub
+    monkeypatch.setattr(
+        hooks_cli,
+        "_forward_diary_to_hub",
+        lambda *a, **k: statuses.append(real_forward(*a, **k)) or statuses[-1],
+    )
+    hooks_cli._ingest_transcript.return_value = ingest_dispatched
+
+    with patch("urllib.request.urlopen", hub):
+        hooks_cli.run_detached_diary_checkpoint(payload_path)
+
+    assert hub.timeouts["write"] == pytest.approx(hooks_cli._HUB_DIARY_TIMEOUT_S)
+    # The hub took the write and timed out: it may have filed it, so no local copy.
+    assert statuses == [None]
+    assert "did not complete the diary checkpoint" in _hook_log()
+    hooks_cli._ingest_transcript.assert_called_once_with(str(path))
+    assert _marker() == marker
+    assert not Path(payload_path).exists()
+
+
+def test_child_never_moves_the_marker_back(tmp_path, monkeypatch, spawned):
+    _, payload_path = _queue_one(tmp_path, spawned)
+    (hooks_cli.STATE_DIR / "sess_last_save").write_text("35", encoding="utf-8")
+    monkeypatch.setattr(hooks_cli, "_forward_diary_to_hub", lambda *a, **k: True)
+
+    hooks_cli.run_detached_diary_checkpoint(payload_path)
+
+    assert _marker() == "35"
+
+
+def test_a_stop_while_the_child_runs_leaves_its_payload_alone(tmp_path, spawned):
+    path, payload_path = _queue_one(tmp_path, spawned)
+    before = Path(payload_path).read_bytes()
+    # The child is alive: its PID slot names a live process (this one).
+    slot = hooks_cli._pid_file_for_cmd(_diary_spawns(spawned)[0])
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    slot.write_text(f"{os.getpid()} {int(time.time())}", encoding="ascii")
+    with path.open("ab") as fh:
+        fh.write(b"".join(_line(_user(f"later question {i}")) + b"\n" for i in range(15)))
+
+    with patch.object(
+        hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
+    ):
+        output = _run_stop(path)
+
+    assert output == {}
+    assert len(_diary_spawns(spawned)) == 1
+    assert Path(payload_path).read_bytes() == before
+    # The running child mines and moves the marker once its own write is done.
+    hooks_cli._ingest_transcript.assert_not_called()
+    hooks_cli._maybe_auto_ingest.assert_not_called()
+    assert _marker() is None
+
+
+def test_spawn_failure_still_mines_and_drops_the_payload(tmp_path, monkeypatch):
+    path = _save_transcript(tmp_path)
+
+    def broken_spawn(cmd):
+        raise OSError("no interpreter")
+
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", broken_spawn)
+
+    with patch.object(
+        hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
+    ):
+        output = _run_stop(path)
+
+    assert output == {}
+    assert "Diary checkpoint not queued" in _hook_log()
+    assert list(hooks_cli.STATE_DIR.glob("diary_checkpoint_*")) == []
+    hooks_cli._ingest_transcript.assert_called_once_with(str(path))
+    hooks_cli._maybe_auto_ingest.assert_called_once_with()
+    # Nothing was filed, but the mine is in flight: the #2403 rule moves the marker.
+    assert _marker() == "20"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b"[1, 2]", b'{"session_id": "sess"}', b'{"session_id": "sess", "recent": []}'],
+)
+def test_child_drops_a_bad_payload_without_writing(tmp_path, monkeypatch, body):
+    payload_path = hooks_cli.STATE_DIR / "diary_checkpoint_sess.json"
+    payload_path.write_bytes(body)
+    monkeypatch.setattr(
+        hooks_cli, "_forward_diary_to_hub", MagicMock(side_effect=AssertionError("hub call"))
+    )
+
+    hooks_cli.run_detached_diary_checkpoint(str(payload_path))
+
+    assert not payload_path.exists()
+    hooks_cli._ingest_transcript.assert_not_called()
+    assert _marker() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_payload_is_readable_only_by_its_owner(tmp_path, spawned):
+    """The payload holds the last user messages of the session."""
+    _, payload_path = _queue_one(tmp_path, spawned)
+    assert Path(payload_path).stat().st_mode & 0o777 == 0o600
+
+
+def test_child_command_runs_in_a_real_interpreter(tmp_path, spawned):
+    """The spawned argv imports and calls the child entry point for real."""
+    _queue_one(tmp_path, spawned)
+    cmd = _diary_spawns(spawned)[0]
+    assert "-c" in cmd
+    missing = tmp_path / "gone.json"
+
+    result = subprocess.run([*cmd[:-1], str(missing)], capture_output=True, text=True, timeout=120)
+
+    assert result.returncode == 0, result.stderr

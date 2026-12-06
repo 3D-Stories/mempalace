@@ -1366,28 +1366,6 @@ _HUB_DIARY_TIMEOUT_S = 60.0
 #: A hub wait is never cut below this, so a late save still gets one real try.
 _HUB_DIARY_MIN_TIMEOUT_S = 1.0
 
-# Claude Code kills the Stop hook 30 s after it starts (``"timeout": 30`` in
-# ``.claude-plugin/hooks/hooks.json``). A killed hook never reaches its
-# ``_last_save`` marker, so the next Stop repeats the whole save and the hub
-# files the note again. A 60 s hub wait can never end inside a 30 s hook, so
-# the Stop hook cuts the wait to what it has left. ``_STOP_HOOK_BUDGET_S`` is
-# the part of the 30 s that ``hook_stop`` plans with; the rest covers the shell
-# wrapper and interpreter start-up, which run before its clock starts.
-# ``_STOP_HOOK_RESERVE_S`` is held back for what follows the hub call: the
-# ingest dispatch, the marker write and the hook's output.
-_STOP_HOOK_BUDGET_S = 25.0
-_STOP_HOOK_RESERVE_S = 3.0
-
-
-def _stop_hook_hub_timeout(hook_started: float) -> float:
-    """Seconds the Stop hook can still give the hub's diary write.
-
-    ``hook_started`` is the ``time.monotonic()`` reading taken when
-    ``hook_stop`` began.
-    """
-    remaining = _STOP_HOOK_BUDGET_S - (time.monotonic() - hook_started) - _STOP_HOOK_RESERVE_S
-    return max(_HUB_DIARY_MIN_TIMEOUT_S, min(_HUB_DIARY_TIMEOUT_S, remaining))
-
 
 def _forward_diary_to_hub(
     agent_name: str, entry: str, topic: str, wing: str, timeout: Optional[float] = None
@@ -1400,8 +1378,8 @@ def _forward_diary_to_hub(
     caller must not retry locally.
 
     ``timeout`` bounds the whole exchange, health probe included, for a caller
-    with a deadline of its own (the Stop hook). Without it the probe and the
-    write keep their fixed waits.
+    with a deadline of its own. Without it the probe and the write keep their
+    fixed waits.
     """
     import urllib.error
     import urllib.request
@@ -1486,6 +1464,169 @@ def _forward_diary_to_hub(
     return True
 
 
+# The Stop hook hands its diary checkpoint to a detached child instead of
+# waiting for the hub. Claude Code kills the hook 30 s after it starts
+# (``.claude-plugin/hooks/hooks.json``), so the hook used to cut its hub wait
+# to about 22 s, and a slow hub held the end of the reply for that long. The
+# child has no such limit: it gives the hub its full wait, then starts the
+# mines and moves the save marker. One child per session runs at a time (its
+# PID slot), and its payload is never replaced while it runs.
+
+
+def _diary_checkpoint_path(session_id: str) -> Path:
+    return STATE_DIR / f"diary_checkpoint_{_sanitize_session_id(session_id)}.json"
+
+
+def _diary_checkpoint_argv(payload_path: Path) -> list:
+    # The messages stay in the payload file: they never appear on argv.
+    return [
+        _mempalace_python(),
+        "-c",
+        "import sys; from mempalace.hooks_cli import run_detached_diary_checkpoint; "
+        "run_detached_diary_checkpoint(sys.argv[1])",
+        str(payload_path),
+    ]
+
+
+def _write_private_json(path: Path, data: dict) -> None:
+    """Replace ``path`` with ``data`` in one step, readable only by its owner."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _queue_diary_checkpoint(payload: dict) -> str:
+    """Start a detached child that files ``payload``.
+
+    Returns ``"queued"`` when a child was started, ``"running"`` when the
+    child for this session is still at work (its payload is left alone; it
+    mines and moves the marker itself), and ``"failed"`` when nothing started.
+    """
+    payload_path = _diary_checkpoint_path(payload["session_id"])
+    cmd = _diary_checkpoint_argv(payload_path)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        # Checked before the write, so a running child's payload is not replaced.
+        if _mine_already_running(cmd):
+            _log("Diary checkpoint not queued: this session's last one is still running")
+            return "running"
+        _write_private_json(payload_path, payload)
+    except (OSError, TypeError, ValueError) as exc:
+        _log(f"Diary checkpoint not queued: {type(exc).__name__}: {exc}")
+        return "failed"
+    try:
+        _spawn_mine(cmd)
+    except OSError as exc:
+        _log(f"Diary checkpoint not queued: {exc}")
+        try:
+            payload_path.unlink()
+        except OSError:
+            pass
+        return "failed"
+    _log("Diary checkpoint queued")
+    return "queued"
+
+
+def _advance_last_save(session_id: str, exchange_count: int) -> None:
+    """Move the session's save marker forward to ``exchange_count``, never back."""
+    marker = STATE_DIR / f"{session_id}_last_save"
+    try:
+        current = int(marker.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        current = 0
+    if exchange_count > current:
+        try:
+            marker.write_text(str(exchange_count), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _file_queued_checkpoint(payload) -> None:
+    """File one queued Stop checkpoint, then mine, then move the marker."""
+    if not isinstance(payload, dict):
+        payload = {}
+    session_id = payload.get("session_id")
+    transcript_path = payload.get("transcript_path")
+    recent = payload.get("recent")
+    exchange_count = payload.get("exchange_count")
+    agent_name = payload.get("agent_name")
+    wing = payload.get("wing", "")
+    if not (
+        isinstance(session_id, str)
+        and session_id
+        and isinstance(transcript_path, str)
+        and transcript_path
+        and isinstance(recent, list)
+        and recent
+        and all(isinstance(message, str) for message in recent)
+        and isinstance(exchange_count, int)
+        and not isinstance(exchange_count, bool)
+        and exchange_count > 0
+        and isinstance(agent_name, str)
+        and agent_name
+        and isinstance(wing, str)
+    ):
+        _log("Diary checkpoint payload invalid; nothing filed")
+        return
+
+    with _hook_write_routing_context() as routing:
+        if routing.blocked:
+            _log_hook_write_blocked(routing, "queued diary checkpoint")
+            return
+        result = _save_diary_direct(
+            transcript_path,
+            session_id,
+            wing=wing,
+            toast=payload.get("toast") is True,
+            agent_name=agent_name,
+            recent_messages=recent,
+        )
+        ingest_dispatched = _ingest_transcript(transcript_path)
+        _maybe_auto_ingest()
+    # The #2403 rule: move the marker when the checkpoint landed OR the
+    # transcript mine is in flight. When nothing succeeded, the next Stop retries.
+    if result.get("count", 0) > 0 or ingest_dispatched:
+        _advance_last_save(session_id, exchange_count)
+
+
+def run_detached_diary_checkpoint(payload_path: str) -> None:
+    """Child entry: file the queued Stop checkpoint, start the mines, move the marker.
+
+    The mines start only after the diary write, so they never hold the palace
+    while that write needs it. The payload and the PID slot go last, so no
+    second checkpoint for the session is queued before the marker moves.
+    """
+    from .miner import _cleanup_mine_pid_file
+
+    path = Path(payload_path)
+    try:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            _log(f"Diary checkpoint payload unreadable: {type(exc).__name__}")
+            return
+        _file_queued_checkpoint(payload)
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        _cleanup_mine_pid_file()
+
+
 def _save_diary_direct(
     transcript_path: str,
     session_id: str,
@@ -1494,7 +1635,8 @@ def _save_diary_direct(
     *,
     agent_name: str,
     recent_messages: Optional[list] = None,
-    hub_timeout: Optional[float] = None,
+    detach: bool = False,
+    exchange_count: Optional[int] = None,
 ) -> dict:
     """Write a diary checkpoint by calling the tool function directly (no MCP roundtrip).
 
@@ -1513,8 +1655,15 @@ def _save_diary_direct(
     transcript (the Stop hook's incremental scan), so the file is not parsed a
     second time; without it the last messages are read from the end of the
     transcript here, never the whole file (sysop #373).
-    ``hub_timeout`` bounds the wait for a hub write for a caller with a
-    deadline; without it the hub wait keeps its default.
+
+    ``detach`` (the Stop hook) hands a direct write to a detached child
+    (``run_detached_diary_checkpoint``) instead of waiting for the hub here.
+    It then returns {"count": 0, "messages": N, "themes": [...],
+    "checkpoint_queued": True}, or {"count": 0, "checkpoint_running": True}
+    while this session's last child still runs. Either way the child files
+    the entry, starts the mines and moves the save marker to
+    ``exchange_count``, so the caller does none of that itself. The daemon
+    route is unchanged.
     """
     if recent_messages is None:
         messages = _extract_recent_messages_tail(transcript_path)
@@ -1585,11 +1734,32 @@ def _save_diary_direct(
             _log(f"Daemon diary checkpoint failed: {result.get('error', job.get('error'))}")
             return {"count": 0}
 
+        if detach:
+            state = _queue_diary_checkpoint(
+                {
+                    "session_id": session_id,
+                    "transcript_path": transcript_path,
+                    "wing": wing,
+                    "toast": bool(toast),
+                    "agent_name": agent_name,
+                    "recent": list(messages),
+                    "exchange_count": exchange_count,
+                }
+            )
+            if state == "queued":
+                return {
+                    "count": 0,
+                    "messages": len(messages),
+                    "themes": themes,
+                    "checkpoint_queued": True,
+                }
+            if state == "running":
+                return {"count": 0, "checkpoint_running": True}
+            return {"count": 0}
+
         # Prefer the hub: it owns the writer lease, so an in-process write
         # loses to it. No hub means no contention, and we write directly.
-        hub_status = _forward_diary_to_hub(
-            agent_name, entry, "checkpoint", wing, timeout=hub_timeout
-        )
+        hub_status = _forward_diary_to_hub(agent_name, entry, "checkpoint", wing)
         if hub_status is None:
             return {"count": 0}
         if hub_status:
@@ -1897,7 +2067,6 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
 
 def hook_stop(data: dict, harness: str):
     """Stop hook: block every N messages for auto-save."""
-    hook_started = time.monotonic()
     if not _palace_root_exists():
         _output({})
         return
@@ -1989,10 +2158,20 @@ def hook_stop(data: dict, harness: str):
                         toast=toast,
                         agent_name=_diary_agent_for_harness(harness),
                         recent_messages=scan.recent,
-                        hub_timeout=_stop_hook_hub_timeout(hook_started),
+                        detach=True,
+                        exchange_count=exchange_count,
                     )
-                    ingest_dispatched = _ingest_transcript(transcript_path)
-                _maybe_auto_ingest()
+                # A queued checkpoint's child files the diary, then starts the
+                # mines and moves the marker; a running child does the same for
+                # an earlier Stop. Neither is repeated here, so this hook never
+                # waits on the hub (that wait held replies for up to 22 s).
+                handed_off = bool(
+                    result.get("checkpoint_queued") or result.get("checkpoint_running")
+                )
+                if not handed_off:
+                    if transcript_path:
+                        ingest_dispatched = _ingest_transcript(transcript_path)
+                    _maybe_auto_ingest()
                 # Advance the save marker when the diary checkpoint landed OR
                 # the transcript ingest is in flight. Gating it on the diary
                 # alone (#2403 defect 4) meant a machine whose diary write
@@ -2010,15 +2189,25 @@ def hook_stop(data: dict, harness: str):
                         last_save_file.write_text(str(exchange_count), encoding="utf-8")
                     except OSError:
                         pass
+                themes = result.get("themes", [])
+                if themes:
+                    tag = " \u2014 " + ", ".join(themes)
+                else:
+                    tag = ""
                 if count > 0:
-                    themes = result.get("themes", [])
-                    if themes:
-                        tag = " \u2014 " + ", ".join(themes)
-                    else:
-                        tag = ""
                     _output(
                         {
                             "systemMessage": f"\u2726 {count} memories woven into the palace{tag}",
+                        }
+                    )
+                elif result.get("checkpoint_queued"):
+                    queued = result.get("messages", 0)
+                    _output(
+                        {
+                            "systemMessage": (
+                                f"\u2726 checkpoint queued \u2014 {queued} messages "
+                                f"being woven into the palace{tag}"
+                            ),
                         }
                     )
                 else:
