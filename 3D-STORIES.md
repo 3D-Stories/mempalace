@@ -122,9 +122,30 @@ release branch. Upstream is [MemPalace/mempalace](https://github.com/MemPalace/m
     - A first scan is cut at 10 s, keeps its place, and that Stop saves nothing. The next Stop
       carries on. Measured on a 3.2 GB log: two Stops (10.0 s, then 1.5 s), then 0.0003 s per
       Stop; the old two parses took 8.5 to 9.8 s each, on every save Stop.
-    - The hub wait is cut to what the hook has left (25 s planned, 3 s kept back, never under
-      1 s). A wait that runs out returns as before: nothing is written a second time, and the
-      marker moves when the save of the log itself was started.
+    - Since `3ds-v3.10.0-9` the Stop hook does not wait for the hub at all. The 25 s cut of
+      `-8` still held a reply for up to 22 s when the hub was slow (about 3 Stops a day, 15 to
+      22 s, measured 2026-11-18 to 2026-12-06). The hook now writes the checkpoint to
+      `hook_state/diary_checkpoint_<session>.json` (mode 0600), starts a detached child, and
+      prints "checkpoint queued". The child gives the hub its usual 60 s write timeout, then
+      tries to start transcript ingest. It moves the save marker forward (never back) when the note lands or
+      `_ingest_transcript` returns `True`, meaning it considers the ingest handled. For example,
+      the mine may already be running or transcript mining may be off. A timeout on the hub's
+      diary write skips the local fallback for that attempt.
+    - A Stop claims the session's slot, named after its payload file, before it writes the
+      payload. A Stop that finds the slot held leaves the payload alone and does nothing else.
+      Under the slot it reads the marker again and queues only if a save is still due, so a
+      child that finished in between is not repeated. A spawn that fails drops the payload,
+      then frees the slot, writes no note, and runs the hook's own transcript step, as a failed
+      note did before. Not covered: the slot helper shared with the mines has two very short
+      races (an empty slot read as stale while its owner writes it, and two Stops reclaiming
+      one stale slot at once), and a slot older than `MEMPALACE_MINE_TIMEOUT_HOURS` (2 h by
+      default) counts as stale.
+    - Not covered: if the hook cannot write the child's PID into the slot after the spawn, the
+      slot keeps the hook's PID. After the hook exits, a later Stop can reclaim the slot and
+      replace the running child's payload.
+    - The child drops the working-folder entries (`''` and `.`) from its import path and puts
+      the hook's own package folder on it when missing, so it imports the copy its hook runs
+      from, not a mempalace checkout in the session's folder.
     - Not covered: the daemon route still waits up to 30 s, and the session-end and pre-compact
       hooks still parse the whole log. A log rewritten in the middle with the same first 4096
       bytes is not noticed; Claude Code only appends.
@@ -135,7 +156,7 @@ are in the 3D-Stories `claude-skills` repository, `tools/mempalace-hub/README.md
 ## Install on the hub
 
 ```bash
-pipx install --force 'git+https://github.com/3D-Stories/mempalace@3ds-v3.10.0-7'
+pipx install --force 'git+https://github.com/3D-Stories/mempalace@3ds-v3.10.0-9'
 ```
 
 Pin the dependencies to the versions already installed, so a reinstall cannot move ChromaDB under
