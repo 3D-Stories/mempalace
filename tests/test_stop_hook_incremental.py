@@ -54,13 +54,19 @@ def _isolated_hook_state(monkeypatch, tmp_path):
     return state_dir
 
 
+_REAL_SPAWN_MINE = hooks_cli._spawn_mine
+
+
 @pytest.fixture(autouse=True)
 def spawned(monkeypatch):
     """No test starts a real process: each spawn is recorded instead."""
     calls = []
 
-    def fake_spawn(cmd):
+    def fake_spawn(cmd, pid_file=None):
         calls.append(list(cmd))
+        if pid_file is not None:
+            # A real child inherits its slot path and frees the slot at exit.
+            monkeypatch.setenv(hooks_cli._MINE_PID_FILE_ENV, str(pid_file))
         return True
 
     monkeypatch.setattr(hooks_cli, "_spawn_mine", fake_spawn)
@@ -1045,13 +1051,95 @@ def test_a_stop_while_the_child_runs_leaves_its_payload_alone(tmp_path, spawned)
     assert _marker() is None
 
 
+def test_a_racing_stop_never_replaces_the_payload_of_the_queued_one(tmp_path, monkeypatch, spawned):
+    """Two Stops of one session queue at once: only one may write and start a child."""
+    path = _save_transcript(tmp_path)
+    real_write = hooks_cli._write_private_json
+    other = {}
+
+    def write_while_another_stop_queues(target, data):
+        if not other:
+            other["started"] = True
+            # The other Stop of this session queues at this very moment.
+            other["state"] = hooks_cli._queue_diary_checkpoint(dict(data, recent=["other stop"]))
+        real_write(target, data)
+
+    monkeypatch.setattr(hooks_cli, "_write_private_json", write_while_another_stop_queues)
+
+    with patch.object(
+        hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
+    ):
+        output = _run_stop(path)
+
+    assert other["state"] == "running", "the Stop that lost the slot must not say queued"
+    assert output["systemMessage"].startswith("✦ checkpoint queued")
+    (cmd,) = _diary_spawns(spawned)
+    payload = json.loads(Path(cmd[-1]).read_text(encoding="utf-8"))
+    assert payload["recent"] == [f"question {i} about the parser" for i in range(20)]
+
+
+def test_a_stop_that_a_finished_child_already_covered_queues_nothing(
+    tmp_path, monkeypatch, spawned
+):
+    """The child finishes after this Stop read the marker: no second note."""
+    path = _save_transcript(tmp_path)
+    real_wing = hooks_cli._wing_from_transcript_path
+
+    def child_finishes_now(transcript_path):
+        # The earlier child filed its note, moved the marker and freed its slot.
+        (hooks_cli.STATE_DIR / "sess_last_save").write_text("20", encoding="utf-8")
+        return real_wing(transcript_path)
+
+    monkeypatch.setattr(hooks_cli, "_wing_from_transcript_path", child_finishes_now)
+
+    with patch.object(
+        hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
+    ):
+        output = _run_stop(path)
+
+    assert output == {}
+    assert _diary_spawns(spawned) == []
+    assert list(hooks_cli.STATE_DIR.glob("diary_checkpoint_*")) == []
+    assert list(hooks_cli._MINE_PID_DIR.glob("*")) == [], "the slot is free again"
+    hooks_cli._ingest_transcript.assert_not_called()
+    hooks_cli._maybe_auto_ingest.assert_not_called()
+    assert _marker() == "20"
+
+
+def test_child_never_imports_a_mempalace_checkout_in_its_working_directory(tmp_path, spawned):
+    """A session inside a mempalace checkout (develop has no child entry) runs this copy."""
+    _queue_one(tmp_path, spawned)
+    cmd = _diary_spawns(spawned)[0]
+    checkout = tmp_path / "checkout"
+    (checkout / "mempalace").mkdir(parents=True)
+    (checkout / "mempalace" / "__init__.py").write_text("", encoding="utf-8")
+    (checkout / "mempalace" / "hooks_cli.py").write_text(
+        "# an older copy without the child entry\n", encoding="utf-8"
+    )
+    payload = tmp_path / "payload.json"
+    payload.write_text("{}", encoding="utf-8")  # malformed: the real child drops it
+    env = dict(os.environ)
+    env.pop(hooks_cli._MINE_PID_FILE_ENV, None)
+
+    result = subprocess.run(
+        [*cmd[:-1], str(payload)],
+        cwd=checkout,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not payload.exists(), "the installed child entry ran and removed its payload"
+
+
 def test_spawn_failure_still_mines_and_drops_the_payload(tmp_path, monkeypatch):
     path = _save_transcript(tmp_path)
-
-    def broken_spawn(cmd):
-        raise OSError("no interpreter")
-
-    monkeypatch.setattr(hooks_cli, "_spawn_mine", broken_spawn)
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", _REAL_SPAWN_MINE)
+    monkeypatch.setattr(
+        hooks_cli.subprocess, "Popen", MagicMock(side_effect=OSError("no interpreter"))
+    )
 
     with patch.object(
         hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
@@ -1061,6 +1149,8 @@ def test_spawn_failure_still_mines_and_drops_the_payload(tmp_path, monkeypatch):
     assert output == {}
     assert "Diary checkpoint not queued" in _hook_log()
     assert list(hooks_cli.STATE_DIR.glob("diary_checkpoint_*")) == []
+    # The slot is free again, so the next save Stop can queue.
+    assert list(hooks_cli._MINE_PID_DIR.glob("*")) == []
     hooks_cli._ingest_transcript.assert_called_once_with(str(path))
     hooks_cli._maybe_auto_ingest.assert_called_once_with()
     # Nothing was filed, but the mine is in flight: the #2403 rule moves the marker.

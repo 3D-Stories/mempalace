@@ -507,7 +507,7 @@ def _claim_mine_slot(cmd: list[str]) -> Optional[Path]:
         return None
 
 
-def _spawn_mine(cmd: list) -> bool:
+def _spawn_mine(cmd: list, pid_file: Optional[Path] = None) -> bool:
     """Spawn a mine subprocess if no live mine is already targeting it.
 
     The PID slot is claimed atomically *before* the spawn, so two near-
@@ -515,6 +515,10 @@ def _spawn_mine(cmd: list) -> bool:
     claimed slot and silently skips. The spawned process inherits a
     ``MEMPALACE_MINE_PID_FILE`` env var so its cleanup hook can remove
     the slot on exit without scanning the directory.
+
+    ``pid_file`` is a slot the caller already claimed with
+    ``_claim_mine_slot``; the spawn then runs in it. On a spawn failure
+    that slot is released too.
 
     Returns True when the target's work is in flight after the call —
     either this call spawned it, or a live mine already held the slot.
@@ -524,7 +528,8 @@ def _spawn_mine(cmd: list) -> bool:
     """
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     log_path = STATE_DIR / "hook.log"
-    pid_file = _claim_mine_slot(cmd)
+    if pid_file is None:
+        pid_file = _claim_mine_slot(cmd)
     if pid_file is None:
         _log(f"Skipping mine: target already running ({' '.join(cmd[-3:])})")
         return True
@@ -1479,10 +1484,14 @@ def _diary_checkpoint_path(session_id: str) -> Path:
 
 def _diary_checkpoint_argv(payload_path: Path) -> list:
     # The messages stay in the payload file: they never appear on argv.
+    # ``-c`` puts the working directory on sys.path, and the child inherits
+    # the session's. In a mempalace checkout that copy would be imported
+    # instead of this installation, so the cwd entries go before the import.
     return [
         _mempalace_python(),
         "-c",
-        "import sys; from mempalace.hooks_cli import run_detached_diary_checkpoint; "
+        "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+        "from mempalace.hooks_cli import run_detached_diary_checkpoint; "
         "run_detached_diary_checkpoint(sys.argv[1])",
         str(payload_path),
     ]
@@ -1508,27 +1517,54 @@ def _write_private_json(path: Path, data: dict) -> None:
         raise
 
 
+def _release_slot(pid_file: Path) -> None:
+    try:
+        pid_file.unlink()
+    except OSError:
+        pass
+
+
 def _queue_diary_checkpoint(payload: dict) -> str:
     """Start a detached child that files ``payload``.
 
-    Returns ``"queued"`` when a child was started, ``"running"`` when the
-    child for this session is still at work (its payload is left alone; it
-    mines and moves the marker itself), and ``"failed"`` when nothing started.
+    Returns ``"queued"`` when a child was started; ``"running"`` when the
+    child for this session still holds its slot (its payload is left alone;
+    it mines and moves the marker itself); ``"covered"`` when a child moved
+    the marker after this Stop read it, so no save is due any more; and
+    ``"failed"`` when nothing started.
     """
-    payload_path = _diary_checkpoint_path(payload["session_id"])
+    exchange_count = payload.get("exchange_count")
+    if not isinstance(exchange_count, int) or isinstance(exchange_count, bool):
+        _log("Diary checkpoint not queued: no exchange count")
+        return "failed"
+    session_id = payload["session_id"]
+    payload_path = _diary_checkpoint_path(session_id)
     cmd = _diary_checkpoint_argv(payload_path)
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        # Checked before the write, so a running child's payload is not replaced.
-        if _mine_already_running(cmd):
-            _log("Diary checkpoint not queued: this session's last one is still running")
-            return "running"
+        # The slot is claimed first (O_EXCL): only the Stop that holds it may
+        # write the payload and start the child, so a payload is never replaced.
+        pid_file = _claim_mine_slot(cmd)
+    except OSError as exc:
+        _log(f"Diary checkpoint not queued: {type(exc).__name__}: {exc}")
+        return "failed"
+    if pid_file is None:
+        _log("Diary checkpoint not queued: this session's last one is still running")
+        return "running"
+    # A child moves the marker before it frees the slot. Read it again under
+    # the slot: one that finished after this Stop read it may cover this save.
+    if exchange_count - _read_last_save(session_id) < SAVE_INTERVAL:
+        _release_slot(pid_file)
+        _log("Diary checkpoint not queued: an earlier checkpoint already covers this Stop")
+        return "covered"
+    try:
         _write_private_json(payload_path, payload)
     except (OSError, TypeError, ValueError) as exc:
+        _release_slot(pid_file)
         _log(f"Diary checkpoint not queued: {type(exc).__name__}: {exc}")
         return "failed"
     try:
-        _spawn_mine(cmd)
+        _spawn_mine(cmd, pid_file=pid_file)  # releases the slot if the spawn fails
     except OSError as exc:
         _log(f"Diary checkpoint not queued: {exc}")
         try:
@@ -1540,16 +1576,20 @@ def _queue_diary_checkpoint(payload: dict) -> str:
     return "queued"
 
 
+def _read_last_save(session_id: str) -> int:
+    try:
+        return int((STATE_DIR / f"{session_id}_last_save").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
 def _advance_last_save(session_id: str, exchange_count: int) -> None:
     """Move the session's save marker forward to ``exchange_count``, never back."""
-    marker = STATE_DIR / f"{session_id}_last_save"
-    try:
-        current = int(marker.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        current = 0
-    if exchange_count > current:
+    if exchange_count > _read_last_save(session_id):
         try:
-            marker.write_text(str(exchange_count), encoding="utf-8")
+            (STATE_DIR / f"{session_id}_last_save").write_text(
+                str(exchange_count), encoding="utf-8"
+            )
         except OSError:
             pass
 
@@ -1755,6 +1795,8 @@ def _save_diary_direct(
                 }
             if state == "running":
                 return {"count": 0, "checkpoint_running": True}
+            if state == "covered":
+                return {"count": 0, "checkpoint_covered": True}
             return {"count": 0}
 
         # Prefer the hub: it owns the writer lease, so an in-process write
@@ -2163,10 +2205,13 @@ def hook_stop(data: dict, harness: str):
                     )
                 # A queued checkpoint's child files the diary, then starts the
                 # mines and moves the marker; a running child does the same for
-                # an earlier Stop. Neither is repeated here, so this hook never
-                # waits on the hub (that wait held replies for up to 22 s).
+                # an earlier Stop, and a covered Stop's save was done by one.
+                # None is repeated here, so this hook never waits on the hub
+                # (that wait held replies for up to 22 s).
                 handed_off = bool(
-                    result.get("checkpoint_queued") or result.get("checkpoint_running")
+                    result.get("checkpoint_queued")
+                    or result.get("checkpoint_running")
+                    or result.get("checkpoint_covered")
                 )
                 if not handed_off:
                     if transcript_path:

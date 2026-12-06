@@ -128,10 +128,16 @@ release branch. Upstream is [MemPalace/mempalace](https://github.com/MemPalace/m
       `hook_state/diary_checkpoint_<session>.json` (mode 0600), starts a detached child, and
       prints "checkpoint queued". The child gives the hub its full 60 s, then starts the log's
       mine, then moves the marker forward (never back). The marker rule is unchanged: it moves
-      when the note landed or the mine was started. A hub wait that runs out writes nothing a
-      second time. One child per session runs at a time: a Stop while it runs leaves its
-      payload alone and does nothing else. A spawn that fails writes no note and starts the
-      mine in the hook, as a failed note did before.
+      when the note landed or when the log has nothing left to mine (its mine started, or
+      mining is off, or there is no log to read). A hub wait that runs out writes nothing a
+      second time. A Stop claims the session's slot before it writes the payload, so one child
+      per session runs at a time, within the slot age limit (`MEMPALACE_MINE_TIMEOUT_HOURS`,
+      2 h by default). A Stop that finds the slot taken leaves the payload alone and does
+      nothing else. A Stop that finds the marker already moved by a child that just finished
+      queues nothing. The child drops the working-folder entries (`''` and `.`) from its import
+      path, so a mempalace checkout in the session's folder is not imported in place of the
+      installed copy. A spawn that fails writes no note and starts the mine in the hook, as a
+      failed note did before.
     - Not covered: the daemon route still waits up to 30 s, and the session-end and pre-compact
       hooks still parse the whole log. A log rewritten in the middle with the same first 4096
       bytes is not noticed; Claude Code only appends.
