@@ -518,7 +518,7 @@ def _spawn_mine(cmd: list, pid_file: Optional[Path] = None) -> bool:
 
     ``pid_file`` is a slot the caller already claimed with
     ``_claim_mine_slot``; the spawn then runs in it. On a spawn failure
-    that slot is released too.
+    that slot stays the caller's to release, after its own cleanup.
 
     Returns True when the target's work is in flight after the call —
     either this call spawned it, or a live mine already held the slot.
@@ -528,7 +528,8 @@ def _spawn_mine(cmd: list, pid_file: Optional[Path] = None) -> bool:
     """
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     log_path = STATE_DIR / "hook.log"
-    if pid_file is None:
+    claimed_here = pid_file is None
+    if claimed_here:
         pid_file = _claim_mine_slot(cmd)
     if pid_file is None:
         _log(f"Skipping mine: target already running ({' '.join(cmd[-3:])})")
@@ -547,10 +548,11 @@ def _spawn_mine(cmd: list, pid_file: Optional[Path] = None) -> bool:
         except OSError:
             # Spawn failed; release the slot we just claimed so the next
             # hook fire can try again rather than skipping forever.
-            try:
-                pid_file.unlink()
-            except OSError:
-                pass
+            if claimed_here:
+                try:
+                    pid_file.unlink()
+                except OSError:
+                    pass
             raise
     try:
         pid_file.write_text(f"{proc.pid} {int(time.time())}")
@@ -1482,19 +1484,34 @@ def _diary_checkpoint_path(session_id: str) -> Path:
     return STATE_DIR / f"diary_checkpoint_{_sanitize_session_id(session_id)}.json"
 
 
+def _package_root() -> str:
+    """The folder this hook's ``mempalace`` package was imported from."""
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
 def _diary_checkpoint_argv(payload_path: Path) -> list:
     # The messages stay in the payload file: they never appear on argv.
     # ``-c`` puts the working directory on sys.path, and the child inherits
-    # the session's. In a mempalace checkout that copy would be imported
-    # instead of this installation, so the cwd entries go before the import.
+    # the session's, so a mempalace checkout there would shadow this copy.
+    # The child drops the cwd entries and imports from this hook's package
+    # folder, adding it only when it is not already on its path.
     return [
         _mempalace_python(),
         "-c",
-        "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+        "import sys; root = sys.argv[1]; "
+        "sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+        "root in sys.path or sys.path.insert(0, root); "
         "from mempalace.hooks_cli import run_detached_diary_checkpoint; "
-        "run_detached_diary_checkpoint(sys.argv[1])",
+        "run_detached_diary_checkpoint(sys.argv[2])",
+        _package_root(),
         str(payload_path),
     ]
+
+
+def _diary_checkpoint_slot(payload_path: Path) -> list:
+    # The slot belongs to the payload file, not to the child's command line,
+    # so a changed interpreter or program text still finds a running child.
+    return ["diary-checkpoint", str(payload_path)]
 
 
 def _write_private_json(path: Path, data: dict) -> None:
@@ -1544,7 +1561,7 @@ def _queue_diary_checkpoint(payload: dict) -> str:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         # The slot is claimed first (O_EXCL): only the Stop that holds it may
         # write the payload and start the child, so a payload is never replaced.
-        pid_file = _claim_mine_slot(cmd)
+        pid_file = _claim_mine_slot(_diary_checkpoint_slot(payload_path))
     except OSError as exc:
         _log(f"Diary checkpoint not queued: {type(exc).__name__}: {exc}")
         return "failed"
@@ -1564,13 +1581,16 @@ def _queue_diary_checkpoint(payload: dict) -> str:
         _log(f"Diary checkpoint not queued: {type(exc).__name__}: {exc}")
         return "failed"
     try:
-        _spawn_mine(cmd, pid_file=pid_file)  # releases the slot if the spawn fails
+        _spawn_mine(cmd, pid_file=pid_file)
     except OSError as exc:
         _log(f"Diary checkpoint not queued: {exc}")
+        # The payload goes before the slot: freed first, a retry could claim
+        # the slot and write a payload that this cleanup would then delete.
         try:
             payload_path.unlink()
         except OSError:
             pass
+        _release_slot(pid_file)
         return "failed"
     _log("Diary checkpoint queued")
     return "queued"
@@ -1700,9 +1720,10 @@ def _save_diary_direct(
     (``run_detached_diary_checkpoint``) instead of waiting for the hub here.
     It then returns {"count": 0, "messages": N, "themes": [...],
     "checkpoint_queued": True}, or {"count": 0, "checkpoint_running": True}
-    while this session's last child still runs. Either way the child files
-    the entry, starts the mines and moves the save marker to
-    ``exchange_count``, so the caller does none of that itself. The daemon
+    while this session's last child still runs, or {"count": 0,
+    "checkpoint_covered": True} when a finished child already moved the
+    marker past this save. In each case a child files the entry, starts the
+    mines and moves the save marker, so the caller does none of that itself. The daemon
     route is unchanged.
     """
     if recent_messages is None:

@@ -1031,7 +1031,7 @@ def test_a_stop_while_the_child_runs_leaves_its_payload_alone(tmp_path, spawned)
     path, payload_path = _queue_one(tmp_path, spawned)
     before = Path(payload_path).read_bytes()
     # The child is alive: its PID slot names a live process (this one).
-    slot = hooks_cli._pid_file_for_cmd(_diary_spawns(spawned)[0])
+    slot = hooks_cli._pid_file_for_cmd(hooks_cli._diary_checkpoint_slot(Path(payload_path)))
     slot.parent.mkdir(parents=True, exist_ok=True)
     slot.write_text(f"{os.getpid()} {int(time.time())}", encoding="ascii")
     with path.open("ab") as fh:
@@ -1132,6 +1132,78 @@ def test_child_never_imports_a_mempalace_checkout_in_its_working_directory(tmp_p
 
     assert result.returncode == 0, result.stderr
     assert not payload.exists(), "the installed child entry ran and removed its payload"
+
+
+def test_child_imports_the_copy_its_hook_runs_from(tmp_path, monkeypatch, spawned):
+    """A hook started from a checkout that is not installed: its child loads that checkout."""
+    hook_copy = tmp_path / "hook-copy"
+    (hook_copy / "mempalace").mkdir(parents=True)
+    (hook_copy / "mempalace" / "__init__.py").write_text("", encoding="utf-8")
+    (hook_copy / "mempalace" / "hooks_cli.py").write_text(
+        "import pathlib\n"
+        "def run_detached_diary_checkpoint(payload_path):\n"
+        "    pathlib.Path(payload_path).with_suffix('.hook-copy-ran').write_text('yes')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hooks_cli, "_package_root", lambda: str(hook_copy), raising=False)
+    _queue_one(tmp_path, spawned)
+    cmd = _diary_spawns(spawned)[0]
+    payload = tmp_path / "payload.json"
+    payload.write_text("{}", encoding="utf-8")
+    env = dict(os.environ)
+    env.pop(hooks_cli._MINE_PID_FILE_ENV, None)
+
+    result = subprocess.run(
+        [*cmd[:-1], str(payload)], env=env, capture_output=True, text=True, timeout=120
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert payload.with_suffix(".hook-copy-ran").exists(), "the child loaded another copy"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable bit")
+def test_a_changed_interpreter_still_finds_the_running_child(tmp_path, monkeypatch, spawned):
+    """The slot belongs to the payload, so a new child command cannot replace its payload."""
+    path, payload_path = _queue_one(tmp_path, spawned)
+    before = Path(payload_path).read_bytes()
+    other_python = tmp_path / "other-python"
+    other_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    other_python.chmod(0o755)
+    monkeypatch.setenv("MEMPALACE_PYTHON", str(other_python))
+
+    with patch.object(
+        hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
+    ):
+        output = _run_stop(path)
+
+    assert output == {}
+    assert len(_diary_spawns(spawned)) == 1
+    assert Path(payload_path).read_bytes() == before
+
+
+def test_a_failed_spawn_drops_its_payload_before_it_frees_the_slot(tmp_path, monkeypatch):
+    """Freed first, a retry could claim the slot and lose its payload to this cleanup."""
+    path = _save_transcript(tmp_path)
+    monkeypatch.setattr(hooks_cli, "_spawn_mine", _REAL_SPAWN_MINE)
+    monkeypatch.setattr(
+        hooks_cli.subprocess, "Popen", MagicMock(side_effect=OSError("no interpreter"))
+    )
+    payloads_at_release = []
+    real_release = hooks_cli._release_slot
+
+    def release(pid_file):
+        payloads_at_release.append(sorted(hooks_cli.STATE_DIR.glob("diary_checkpoint_*")))
+        real_release(pid_file)
+
+    monkeypatch.setattr(hooks_cli, "_release_slot", release)
+
+    with patch.object(
+        hooks_cli, "_forward_diary_to_hub", side_effect=AssertionError("foreground hub call")
+    ):
+        _run_stop(path)
+
+    assert payloads_at_release == [[]]
+    assert list(hooks_cli._MINE_PID_DIR.glob("*")) == []
 
 
 def test_spawn_failure_still_mines_and_drops_the_payload(tmp_path, monkeypatch):

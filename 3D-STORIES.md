@@ -128,16 +128,21 @@ release branch. Upstream is [MemPalace/mempalace](https://github.com/MemPalace/m
       `hook_state/diary_checkpoint_<session>.json` (mode 0600), starts a detached child, and
       prints "checkpoint queued". The child gives the hub its full 60 s, then starts the log's
       mine, then moves the marker forward (never back). The marker rule is unchanged: it moves
-      when the note landed or when the log has nothing left to mine (its mine started, or
-      mining is off, or there is no log to read). A hub wait that runs out writes nothing a
-      second time. A Stop claims the session's slot before it writes the payload, so one child
-      per session runs at a time, within the slot age limit (`MEMPALACE_MINE_TIMEOUT_HOURS`,
-      2 h by default). A Stop that finds the slot taken leaves the payload alone and does
-      nothing else. A Stop that finds the marker already moved by a child that just finished
-      queues nothing. The child drops the working-folder entries (`''` and `.`) from its import
-      path, so a mempalace checkout in the session's folder is not imported in place of the
-      installed copy. A spawn that fails writes no note and starts the mine in the hook, as a
-      failed note did before.
+      when the note landed or when `_ingest_transcript` reports no ingest work left pending
+      (the mine was started, or mining is off, the log is missing or too small, or the config
+      could not be read). A hub wait that runs out writes nothing a second time.
+    - A Stop claims the session's slot, named after its payload file, before it writes the
+      payload. A Stop that finds the slot held leaves the payload alone and does nothing else.
+      Under the slot it reads the marker again and queues only if a save is still due, so a
+      child that finished in between is not repeated. A spawn that fails drops the payload,
+      then frees the slot, writes no note, and runs the hook's own transcript step, as a failed
+      note did before. Not covered: the slot helper shared with the mines has two very short
+      races (an empty slot read as stale while its owner writes it, and two Stops reclaiming
+      one stale slot at once), and a slot older than `MEMPALACE_MINE_TIMEOUT_HOURS` (2 h by
+      default) counts as stale.
+    - The child drops the working-folder entries (`''` and `.`) from its import path and puts
+      the hook's own package folder on it when missing, so it imports the copy its hook runs
+      from, not a mempalace checkout in the session's folder.
     - Not covered: the daemon route still waits up to 30 s, and the session-end and pre-compact
       hooks still parse the whole log. A log rewritten in the middle with the same first 4096
       bytes is not noticed; Claude Code only appends.
